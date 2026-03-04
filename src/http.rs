@@ -1,20 +1,16 @@
 use std::collections::HashMap;
-use std::time::Instant;
 
 use crate::url::WatchTarget;
 use crate::watcher::{
-    ConnectionState, PathWatcher, WatchError, WatchEvent, WatchEventKind, WatchOptions,
+    ConnectionState, PathWatcher, PollingState, WatchError, WatchEvent, WatchEventKind,
+    WatchOptions,
 };
 
 pub struct HttpWatcher {
     client: reqwest::blocking::Client,
     base_url: String,
     known_etags: HashMap<String, String>,
-    last_poll: Instant,
-    poll_interval: std::time::Duration,
-    loss_timeout: std::time::Duration,
-    last_success: Instant,
-    pending: Vec<WatchEvent>,
+    state: PollingState,
 }
 
 impl HttpWatcher {
@@ -52,21 +48,16 @@ impl HttpWatcher {
             client,
             base_url,
             known_etags: HashMap::new(),
-            last_poll: Instant::now() - options.poll_interval,
-            poll_interval: options.poll_interval,
-            loss_timeout: options.loss_timeout,
-            last_success: Instant::now(),
-            pending: Vec::new(),
+            state: PollingState::new(options),
         })
     }
 }
 
 impl PathWatcher for HttpWatcher {
     fn poll(&mut self) -> Result<Vec<WatchEvent>, WatchError> {
-        if self.last_poll.elapsed() < self.poll_interval {
+        if !self.state.should_poll() {
             return Ok(Vec::new());
         }
-        self.last_poll = Instant::now();
 
         let response = self
             .client
@@ -82,7 +73,7 @@ impl PathWatcher for HttpWatcher {
             )));
         }
 
-        self.last_success = Instant::now();
+        self.state.mark_success();
 
         let etag = response
             .headers()
@@ -102,7 +93,7 @@ impl PathWatcher for HttpWatcher {
                 } else {
                     WatchEventKind::Created
                 };
-                self.pending.push(WatchEvent {
+                self.state.push(WatchEvent {
                     path: self.base_url.clone(),
                     kind,
                 });
@@ -110,7 +101,7 @@ impl PathWatcher for HttpWatcher {
             }
         }
 
-        Ok(std::mem::take(&mut self.pending))
+        Ok(self.state.take_pending())
     }
 
     fn read(&mut self, path: &str) -> Result<Vec<u8>, WatchError> {
@@ -134,7 +125,7 @@ impl PathWatcher for HttpWatcher {
             )));
         }
 
-        self.last_success = Instant::now();
+        self.state.mark_success();
         response
             .bytes()
             .map(|b| b.to_vec())
@@ -142,17 +133,10 @@ impl PathWatcher for HttpWatcher {
     }
 
     fn has_pending(&self) -> bool {
-        !self.pending.is_empty()
+        self.state.has_pending()
     }
 
     fn connection_state(&self) -> ConnectionState {
-        let elapsed = self.last_success.elapsed();
-        if elapsed < self.poll_interval * 2 {
-            ConnectionState::Connected
-        } else if elapsed < self.loss_timeout {
-            ConnectionState::Degraded
-        } else {
-            ConnectionState::Lost
-        }
+        self.state.connection_state()
     }
 }

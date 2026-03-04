@@ -1,13 +1,12 @@
 use std::collections::HashMap;
 use std::io::Read;
 use std::net::TcpStream;
-use std::time::{Duration, Instant};
-
 use ssh2::Session;
 
 use crate::url::WatchTarget;
 use crate::watcher::{
-    ConnectionState, PathWatcher, WatchError, WatchEvent, WatchEventKind, WatchOptions,
+    ConnectionState, PathWatcher, PollingState, WatchError, WatchEvent, WatchEventKind,
+    WatchOptions,
 };
 
 enum WatchMode {
@@ -17,7 +16,6 @@ enum WatchMode {
     },
     StatPoll {
         known_mtimes: HashMap<String, i64>,
-        last_poll: Instant,
     },
 }
 
@@ -25,10 +23,7 @@ pub struct SshWatcher {
     session: Session,
     target: WatchTarget,
     mode: WatchMode,
-    pending: Vec<WatchEvent>,
-    poll_interval: Duration,
-    loss_timeout: Duration,
-    last_success: Instant,
+    state: PollingState,
 }
 
 impl SshWatcher {
@@ -53,17 +48,13 @@ impl SshWatcher {
 
         let mode = try_inotifywait(&session, &target.path).unwrap_or_else(|| WatchMode::StatPoll {
             known_mtimes: HashMap::new(),
-            last_poll: Instant::now() - options.poll_interval,
         });
 
         Ok(Self {
             session,
             target,
             mode,
-            pending: Vec::new(),
-            poll_interval: options.poll_interval,
-            loss_timeout: options.loss_timeout,
-            last_success: Instant::now(),
+            state: PollingState::new(options),
         })
     }
 }
@@ -129,22 +120,18 @@ impl PathWatcher for SshWatcher {
                     let line = String::from_utf8_lossy(&buf[..pos]).to_string();
                     buf.drain(..=pos);
                     if let Some(event) = parse_inotify_line(&line) {
-                        self.pending.push(event);
+                        self.state.push(event);
                     }
                 }
 
-                if !self.pending.is_empty() {
-                    self.last_success = Instant::now();
+                if self.state.has_pending() {
+                    self.state.mark_success();
                 }
             }
-            WatchMode::StatPoll {
-                known_mtimes,
-                last_poll,
-            } => {
-                if last_poll.elapsed() < self.poll_interval {
+            WatchMode::StatPoll { known_mtimes } => {
+                if !self.state.should_poll() {
                     return Ok(Vec::new());
                 }
-                *last_poll = Instant::now();
 
                 let path = self.target.path.clone();
                 let mut channel = self
@@ -166,7 +153,7 @@ impl PathWatcher for SshWatcher {
                     .map_err(|e| WatchError::Ssh(e.to_string()))?;
                 let _ = channel.wait_close();
 
-                self.last_success = Instant::now();
+                self.state.mark_success();
 
                 let mut current_mtimes: HashMap<String, i64> = HashMap::new();
                 for line in output.lines() {
@@ -192,7 +179,7 @@ impl PathWatcher for SshWatcher {
                         } else {
                             WatchEventKind::Created
                         };
-                        self.pending.push(WatchEvent {
+                        self.state.push(WatchEvent {
                             path: file_path.clone(),
                             kind,
                         });
@@ -203,7 +190,7 @@ impl PathWatcher for SshWatcher {
             }
         }
 
-        Ok(std::mem::take(&mut self.pending))
+        Ok(self.state.take_pending())
     }
 
     fn read(&mut self, path: &str) -> Result<Vec<u8>, WatchError> {
@@ -220,23 +207,16 @@ impl PathWatcher for SshWatcher {
         file.read_to_end(&mut buf)
             .map_err(|e| WatchError::Ssh(e.to_string()))?;
 
-        self.last_success = Instant::now();
+        self.state.mark_success();
         Ok(buf)
     }
 
     fn has_pending(&self) -> bool {
-        !self.pending.is_empty()
+        self.state.has_pending()
     }
 
     fn connection_state(&self) -> ConnectionState {
-        let elapsed = self.last_success.elapsed();
-        if elapsed < self.poll_interval * 2 {
-            ConnectionState::Connected
-        } else if elapsed < self.loss_timeout {
-            ConnectionState::Degraded
-        } else {
-            ConnectionState::Lost
-        }
+        self.state.connection_state()
     }
 }
 

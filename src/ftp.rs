@@ -1,22 +1,18 @@
 use std::collections::HashMap;
-use std::time::Instant;
 
 use suppaftp::FtpStream;
 
 use crate::url::WatchTarget;
 use crate::watcher::{
-    ConnectionState, PathWatcher, WatchError, WatchEvent, WatchEventKind, WatchOptions,
+    ConnectionState, PathWatcher, PollingState, WatchError, WatchEvent, WatchEventKind,
+    WatchOptions,
 };
 
 pub struct FtpWatcher {
     stream: FtpStream,
     target: WatchTarget,
     known_mtimes: HashMap<String, String>,
-    last_poll: Instant,
-    poll_interval: std::time::Duration,
-    loss_timeout: std::time::Duration,
-    last_success: Instant,
-    pending: Vec<WatchEvent>,
+    state: PollingState,
 }
 
 impl FtpWatcher {
@@ -42,28 +38,23 @@ impl FtpWatcher {
             stream,
             target,
             known_mtimes: HashMap::new(),
-            last_poll: Instant::now() - options.poll_interval,
-            poll_interval: options.poll_interval,
-            loss_timeout: options.loss_timeout,
-            last_success: Instant::now(),
-            pending: Vec::new(),
+            state: PollingState::new(options),
         })
     }
 }
 
 impl PathWatcher for FtpWatcher {
     fn poll(&mut self) -> Result<Vec<WatchEvent>, WatchError> {
-        if self.last_poll.elapsed() < self.poll_interval {
+        if !self.state.should_poll() {
             return Ok(Vec::new());
         }
-        self.last_poll = Instant::now();
 
         let listing = self
             .stream
             .nlst(Some(&self.target.path))
             .map_err(|e| WatchError::Ftp(e.to_string()))?;
 
-        self.last_success = Instant::now();
+        self.state.mark_success();
 
         let mut current: HashMap<String, String> = HashMap::new();
         for file_path in &listing {
@@ -86,7 +77,7 @@ impl PathWatcher for FtpWatcher {
                 } else {
                     WatchEventKind::Created
                 };
-                self.pending.push(WatchEvent {
+                self.state.push(WatchEvent {
                     path: file_path.clone(),
                     kind,
                 });
@@ -94,7 +85,7 @@ impl PathWatcher for FtpWatcher {
         }
 
         self.known_mtimes = current;
-        Ok(std::mem::take(&mut self.pending))
+        Ok(self.state.take_pending())
     }
 
     fn read(&mut self, path: &str) -> Result<Vec<u8>, WatchError> {
@@ -103,22 +94,15 @@ impl PathWatcher for FtpWatcher {
             .retr_as_buffer(path)
             .map_err(|e| WatchError::Ftp(e.to_string()))?;
 
-        self.last_success = Instant::now();
+        self.state.mark_success();
         Ok(cursor.into_inner())
     }
 
     fn has_pending(&self) -> bool {
-        !self.pending.is_empty()
+        self.state.has_pending()
     }
 
     fn connection_state(&self) -> ConnectionState {
-        let elapsed = self.last_success.elapsed();
-        if elapsed < self.poll_interval * 2 {
-            ConnectionState::Connected
-        } else if elapsed < self.loss_timeout {
-            ConnectionState::Degraded
-        } else {
-            ConnectionState::Lost
-        }
+        self.state.connection_state()
     }
 }
